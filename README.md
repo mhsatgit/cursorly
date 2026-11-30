@@ -15,6 +15,7 @@
 ```text
 [ TOUCH STREAM ] ──► [ TRANSPORT ] ──► [ GESTURE ENGINE ] ──► [ 1€ FILTER & BALLISTICS ] ──► [ SUB-PIXEL ACCUMULATOR ] ──► [ WIN32 / BT HID ]
 ```
+[Check out a simulation of Cursorly for visual understanding](https://mhsatgit.github.io/lab/cursorly-trackpad/)
 
 ## Key Features
 
