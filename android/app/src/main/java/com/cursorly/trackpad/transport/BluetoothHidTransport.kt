@@ -24,6 +24,7 @@ import org.json.JSONObject
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Standalone Bluetooth HID Mouse/Trackpad transport using Android's BluetoothHidDevice API.
@@ -33,6 +34,7 @@ class BluetoothHidTransport(private val context: Context) : TrackpadTransport {
 
     companion object {
         private const val REPORT_ID_MOUSE = 1
+        private const val CONNECT_TIMEOUT_SEC = 12L
 
         // Standard Mouse HID Descriptor (Report ID 1):
         // Byte 0: 3 buttons + 5 padding bits
@@ -82,6 +84,9 @@ class BluetoothHidTransport(private val context: Context) : TrackpadTransport {
     private val gestureEngine = LocalHidGestureEngine()
     private val executor = Executors.newSingleThreadScheduledExecutor()
     private var pendingFuture: ScheduledFuture<*>? = null
+    private var connectTimeoutFuture: ScheduledFuture<*>? = null
+    private var registerRetryFuture: ScheduledFuture<*>? = null
+    private val attemptSeq = AtomicInteger(0)
 
     private val _status = MutableStateFlow(ConnectionStatus())
     override val status: StateFlow<ConnectionStatus> = _status.asStateFlow()
@@ -92,31 +97,54 @@ class BluetoothHidTransport(private val context: Context) : TrackpadTransport {
     private val _remoteState = MutableStateFlow<HostStateSync?>(null)
     override val remoteState: StateFlow<HostStateSync?> = _remoteState.asStateFlow()
 
+    @Volatile
     private var adapter: BluetoothAdapter? = null
+    @Volatile
     private var hidDevice: BluetoothHidDevice? = null
+    @Volatile
     private var hostDevice: BluetoothDevice? = null
+    @Volatile
     private var pendingTarget: ConnectionTarget? = null
+    @Volatile
+    private var appRegistered = false
+    @Volatile
+    private var protocolMode: Byte = BluetoothHidDevice.PROTOCOL_REPORT_MODE
+    @Volatile
+    private var manualDisconnect = false
 
     private val hidCallback = object : BluetoothHidDevice.Callback() {
         @SuppressLint("MissingPermission")
         override fun onAppStatusChanged(pluggedDevice: BluetoothDevice?, registered: Boolean) {
+            appRegistered = registered
             val target = pendingTarget ?: return
+            val hid = hidDevice ?: return
             if (registered) {
                 val mac = target.btAddress
-                val device = if (mac != null) adapter?.getRemoteDevice(mac) else pluggedDevice
-                if (device != null) {
-                    hidDevice?.connect(device)
+                val device = if (!mac.isNullOrBlank()) adapter?.getRemoteDevice(mac) else pluggedDevice
+                if (device == null) {
+                    connectTimeoutFuture?.cancel(false)
+                    _status.value = ConnectionStatus(ConnectionState.ERROR, target, "Target Bluetooth PC not found")
+                    return
                 }
-            } else {
-                _status.value = ConnectionStatus(ConnectionState.ERROR, target, "HID registration failed")
+                initiateHidConnect(hid, device, target)
+            } else if (_status.value.state == ConnectionState.CONNECTING && !manualDisconnect) {
+                connectTimeoutFuture?.cancel(false)
+                _status.value = ConnectionStatus(
+                    ConnectionState.ERROR,
+                    target,
+                    "HID registration failed — try 'BT Host' or toggle Bluetooth",
+                )
             }
         }
 
+        @SuppressLint("MissingPermission")
         override fun onConnectionStateChanged(device: BluetoothDevice?, state: Int) {
             val target = pendingTarget
             when (state) {
                 BluetoothProfile.STATE_CONNECTED -> {
+                    connectTimeoutFuture?.cancel(false)
                     hostDevice = device
+                    protocolMode = BluetoothHidDevice.PROTOCOL_REPORT_MODE
                     val deviceName = if (HostDiscoveryManager.hasBluetoothPermissions(context)) {
                         try {
                             device?.name
@@ -136,19 +164,67 @@ class BluetoothHidTransport(private val context: Context) : TrackpadTransport {
                     _status.value = ConnectionStatus(
                         state = ConnectionState.CONNECTING,
                         target = target,
-                        detail = "Pairing HID with ${target?.hostName ?: "PC"}...",
+                        detail = "Connecting BT HID to ${target?.hostName ?: "PC"}...",
                     )
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
+                    val wasConnecting = _status.value.state == ConnectionState.CONNECTING
+                    val wasConnected = _status.value.state == ConnectionState.CONNECTED
+                    connectTimeoutFuture?.cancel(false)
                     hostDevice = null
-                    executor.execute {
-                        pendingFuture?.cancel(false)
-                        pendingFuture = null
-                        gestureEngine.reset()
+                    pendingFuture?.cancel(false)
+                    pendingFuture = null
+                    gestureEngine.reset()
+                    if (!manualDisconnect && wasConnecting && target != null) {
+                        _status.value = ConnectionStatus(
+                            state = ConnectionState.ERROR,
+                            target = target,
+                            detail = "PC rejected BT HID — re-pair PC while Cursorly is open, or use 'BT Host'",
+                        )
+                    } else if (wasConnected || manualDisconnect) {
+                        _status.value = ConnectionStatus(ConnectionState.DISCONNECTED, null, "Not connected")
                     }
-                    _status.value = ConnectionStatus(ConnectionState.DISCONNECTED, null, "Not connected")
                 }
             }
+        }
+
+        @SuppressLint("MissingPermission")
+        override fun onGetReport(device: BluetoothDevice?, type: Byte, id: Byte, bufferSize: Int) {
+            val hid = hidDevice ?: return
+            val dev = device ?: return
+            if (type == BluetoothHidDevice.REPORT_TYPE_INPUT) {
+                val empty = if (protocolMode == BluetoothHidDevice.PROTOCOL_BOOT_MODE) {
+                    byteArrayOf(0, 0, 0, 0)
+                } else {
+                    byteArrayOf(0, 0, 0, 0, 0)
+                }
+                try {
+                    hid.replyReport(dev, type, id, empty)
+                } catch (_: Exception) {
+                }
+            } else {
+                try {
+                    hid.reportError(dev, BluetoothHidDevice.ERROR_RSP_UNSUPPORTED_REQ)
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        override fun onSetProtocol(device: BluetoothDevice?, protocol: Byte) {
+            protocolMode = protocol
+        }
+
+        override fun onSetReport(device: BluetoothDevice?, type: Byte, id: Byte, data: ByteArray?) {
+            // Accepted
+        }
+
+        override fun onVirtualCableUnplug(device: BluetoothDevice?) {
+            connectTimeoutFuture?.cancel(false)
+            hostDevice = null
+            pendingFuture?.cancel(false)
+            pendingFuture = null
+            gestureEngine.reset()
+            _status.value = ConnectionStatus(ConnectionState.DISCONNECTED, null, "Not connected")
         }
     }
 
@@ -158,21 +234,88 @@ class BluetoothHidTransport(private val context: Context) : TrackpadTransport {
             if (profile != BluetoothProfile.HID_DEVICE) return
             val hid = proxy as BluetoothHidDevice
             hidDevice = hid
-            val sdp = BluetoothHidDeviceAppSdpSettings(
-                "Cursorly Trackpad",
-                "Precision Wireless Trackpad",
-                "Cursorly",
-                BluetoothHidDevice.SUBCLASS1_MOUSE,
-                MOUSE_HID_DESCRIPTOR,
-            )
-            hid.registerApp(sdp, null, null, executor, hidCallback)
+            val target = pendingTarget ?: return
+            val attemptId = attemptSeq.get()
+            registerHidApp(hid, target, attemptId, allowRetry = true)
         }
 
         override fun onServiceDisconnected(profile: Int) {
             if (profile == BluetoothProfile.HID_DEVICE) {
+                appRegistered = false
                 hidDevice = null
                 hostDevice = null
             }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun registerHidApp(
+        hid: BluetoothHidDevice,
+        target: ConnectionTarget,
+        attemptId: Int,
+        allowRetry: Boolean,
+    ) {
+        if (manualDisconnect || attemptSeq.get() != attemptId) return
+        val sdp = BluetoothHidDeviceAppSdpSettings(
+            "Cursorly Trackpad",
+            "Precision Wireless Trackpad",
+            "Cursorly",
+            BluetoothHidDevice.SUBCLASS1_MOUSE,
+            MOUSE_HID_DESCRIPTOR,
+        )
+        val ok = try {
+            hid.registerApp(sdp, null, null, executor, hidCallback)
+        } catch (_: Exception) {
+            false
+        }
+        if (!ok) {
+            if (allowRetry) {
+                registerRetryFuture?.cancel(false)
+                registerRetryFuture = executor.schedule(
+                    { registerHidApp(hid, target, attemptId, allowRetry = false) },
+                    350,
+                    TimeUnit.MILLISECONDS,
+                )
+            } else if (!manualDisconnect && attemptSeq.get() == attemptId) {
+                connectTimeoutFuture?.cancel(false)
+                _status.value = ConnectionStatus(
+                    ConnectionState.ERROR,
+                    target,
+                    "HID registration failed — try 'BT Host' or toggle Bluetooth",
+                )
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun initiateHidConnect(hid: BluetoothHidDevice, device: BluetoothDevice, target: ConnectionTarget) {
+        try {
+            if (hid.getConnectionState(device) == BluetoothProfile.STATE_CONNECTED) {
+                connectTimeoutFuture?.cancel(false)
+                hostDevice = device
+                protocolMode = BluetoothHidDevice.PROTOCOL_REPORT_MODE
+                _status.value = ConnectionStatus(
+                    state = ConnectionState.CONNECTED,
+                    target = target,
+                    detail = "${target.hostName} · BT HID Mouse",
+                )
+                return
+            }
+        } catch (_: Exception) {
+        }
+
+        val initiated = try {
+            hid.connect(device)
+        } catch (_: Exception) {
+            false
+        }
+        if (!initiated) {
+            connectTimeoutFuture?.cancel(false)
+            _status.value = ConnectionStatus(
+                state = ConnectionState.ERROR,
+                target = target,
+                detail = "PC rejected BT HID — re-pair PC while Cursorly is open, or use 'BT Host'",
+            )
         }
     }
 
@@ -188,7 +331,14 @@ class BluetoothHidTransport(private val context: Context) : TrackpadTransport {
             _status.value = ConnectionStatus(ConnectionState.ERROR, target, "Enable Bluetooth first")
             return
         }
+        if (target.btAddress.isNullOrBlank()) {
+            _status.value = ConnectionStatus(ConnectionState.ERROR, target, "Bluetooth MAC address unavailable")
+            return
+        }
+
         disconnect()
+        manualDisconnect = false
+        val attemptId = attemptSeq.incrementAndGet()
         adapter = btAdapter
         pendingTarget = target
         executor.execute { gestureEngine.reset() }
@@ -197,11 +347,41 @@ class BluetoothHidTransport(private val context: Context) : TrackpadTransport {
             target = target,
             detail = "Starting Bluetooth HID Mouse...",
         )
-        btAdapter.getProfileProxy(context, profileListener, BluetoothProfile.HID_DEVICE)
+
+        connectTimeoutFuture?.cancel(false)
+        connectTimeoutFuture = executor.schedule(
+            {
+                if (!manualDisconnect && attemptSeq.get() == attemptId && _status.value.state == ConnectionState.CONNECTING) {
+                    _status.value = ConnectionStatus(
+                        state = ConnectionState.ERROR,
+                        target = target,
+                        detail = "BT HID timed out — re-pair PC while Cursorly is open, or use 'BT Host'",
+                    )
+                }
+            },
+            CONNECT_TIMEOUT_SEC,
+            TimeUnit.SECONDS,
+        )
+
+        val proxyOpened = btAdapter.getProfileProxy(context, profileListener, BluetoothProfile.HID_DEVICE)
+        if (!proxyOpened) {
+            connectTimeoutFuture?.cancel(false)
+            _status.value = ConnectionStatus(
+                state = ConnectionState.ERROR,
+                target = target,
+                detail = "Bluetooth HID Mouse unsupported on this device — use 'BT Host'",
+            )
+        }
     }
 
     @SuppressLint("MissingPermission")
     override fun disconnect() {
+        manualDisconnect = true
+        attemptSeq.incrementAndGet()
+        connectTimeoutFuture?.cancel(false)
+        connectTimeoutFuture = null
+        registerRetryFuture?.cancel(false)
+        registerRetryFuture = null
         val device = hostDevice
         val hid = hidDevice
         if (device != null && hid != null) {
@@ -210,13 +390,17 @@ class BluetoothHidTransport(private val context: Context) : TrackpadTransport {
             } catch (_: Exception) {
             }
         }
-        try {
-            hid?.unregisterApp()
-        } catch (_: Exception) {
-        }
         if (hid != null) {
-            adapter?.closeProfileProxy(BluetoothProfile.HID_DEVICE, hid)
+            try {
+                hid.unregisterApp()
+            } catch (_: Exception) {
+            }
+            try {
+                adapter?.closeProfileProxy(BluetoothProfile.HID_DEVICE, hid)
+            } catch (_: Exception) {
+            }
         }
+        appRegistered = false
         hidDevice = null
         hostDevice = null
         pendingTarget = null
@@ -289,18 +473,9 @@ class BluetoothHidTransport(private val context: Context) : TrackpadTransport {
                     }
                     "set_natural_scroll" -> gestureEngine.naturalScroll = obj.optBoolean("enabled", false)
                     "set_tap_to_click" -> gestureEngine.tapToClick = obj.optBoolean("enabled", true)
-                    "left_click" -> {
-                        sendHidReport(HidReportAction(buttons = 0x01))
-                        sendHidReport(HidReportAction(buttons = 0x00))
-                    }
-                    "right_click" -> {
-                        sendHidReport(HidReportAction(buttons = 0x02))
-                        sendHidReport(HidReportAction(buttons = 0x00))
-                    }
-                    "middle_click" -> {
-                        sendHidReport(HidReportAction(buttons = 0x04))
-                        sendHidReport(HidReportAction(buttons = 0x00))
-                    }
+                    "left_click" -> gestureEngine.clickButton(0x01).forEach { sendHidReport(it) }
+                    "right_click" -> gestureEngine.clickButton(0x02).forEach { sendHidReport(it) }
+                    "middle_click" -> gestureEngine.clickButton(0x04).forEach { sendHidReport(it) }
                 }
             } catch (_: Exception) {
             }
@@ -311,15 +486,25 @@ class BluetoothHidTransport(private val context: Context) : TrackpadTransport {
     private fun sendHidReport(action: HidReportAction) {
         val hid = hidDevice ?: return
         val device = hostDevice ?: return
-        val report = byteArrayOf(
-            (action.buttons and 0x07).toByte(),
-            action.dx.coerceIn(-127, 127).toByte(),
-            action.dy.coerceIn(-127, 127).toByte(),
-            action.wheelV.coerceIn(-127, 127).toByte(),
-            action.wheelH.coerceIn(-127, 127).toByte(),
-        )
+        val report = if (protocolMode == BluetoothHidDevice.PROTOCOL_BOOT_MODE) {
+            byteArrayOf(
+                (action.buttons and 0x07).toByte(),
+                action.dx.coerceIn(-127, 127).toByte(),
+                action.dy.coerceIn(-127, 127).toByte(),
+                action.wheelV.coerceIn(-127, 127).toByte(),
+            )
+        } else {
+            byteArrayOf(
+                (action.buttons and 0x07).toByte(),
+                action.dx.coerceIn(-127, 127).toByte(),
+                action.dy.coerceIn(-127, 127).toByte(),
+                action.wheelV.coerceIn(-127, 127).toByte(),
+                action.wheelH.coerceIn(-127, 127).toByte(),
+            )
+        }
+        val reportId = if (protocolMode == BluetoothHidDevice.PROTOCOL_BOOT_MODE) 0 else REPORT_ID_MOUSE
         try {
-            hid.sendReport(device, REPORT_ID_MOUSE, report)
+            hid.sendReport(device, reportId, report)
         } catch (_: Exception) {
         }
     }

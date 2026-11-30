@@ -6,11 +6,15 @@ using Python's native AF_BLUETOOTH socket support on Windows, carrying the
 exact same 18-byte binary touch frames and JSON control messages as WebSocket.
 """
 
+import ctypes
+from ctypes import wintypes
 import json
 import socket
 import struct
+import sys
 import threading
-from typing import Callable, List, Optional, Tuple
+import uuid
+from typing import Any, Callable, List, Optional, Tuple
 
 from .discovery import CURSORLY_BT_UUID
 
@@ -24,6 +28,146 @@ MAX_FRAME_SIZE = 65535
 
 PACKET_FORMAT = "!BBffd"
 PACKET_SIZE = struct.calcsize(PACKET_FORMAT)
+
+# Windows Bluetooth SDP / Winsock constants
+_AF_BTH = 32
+_BTHPROTO_RFCOMM = 3
+_BT_PORT_ANY_WIN32 = 0xFFFFFFFF
+_NS_BTH = 16
+_RNRSERVICE_REGISTER = 0
+_RNRSERVICE_DELETE = 2
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class _SOCKADDR_BTH(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("addressFamily", wintypes.USHORT),
+        ("btAddr", ctypes.c_uint64),
+        ("serviceClassId", _GUID),
+        ("port", wintypes.ULONG),
+    ]
+
+
+class _SOCKET_ADDRESS(ctypes.Structure):
+    _fields_ = [
+        ("lpSockaddr", ctypes.c_void_p),
+        ("iSockaddrLength", wintypes.INT),
+    ]
+
+
+class _CSADDR_INFO(ctypes.Structure):
+    _fields_ = [
+        ("LocalAddr", _SOCKET_ADDRESS),
+        ("RemoteAddr", _SOCKET_ADDRESS),
+        ("iSocketType", wintypes.INT),
+        ("iProtocol", wintypes.INT),
+    ]
+
+
+class _WSAQUERYSETW(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("lpszServiceInstanceName", wintypes.LPWSTR),
+        ("lpServiceClassId", ctypes.POINTER(_GUID)),
+        ("lpVersion", ctypes.c_void_p),
+        ("lpszComment", wintypes.LPWSTR),
+        ("dwNameSpace", wintypes.DWORD),
+        ("lpNSProviderId", ctypes.c_void_p),
+        ("lpszContext", wintypes.LPWSTR),
+        ("dwNumberOfProtocols", wintypes.DWORD),
+        ("lpafpProtocols", ctypes.c_void_p),
+        ("lpszQueryString", wintypes.LPWSTR),
+        ("dwNumberOfCsAddrs", wintypes.DWORD),
+        ("lpcsaBuffer", ctypes.POINTER(_CSADDR_INFO)),
+        ("dwOutputFlags", wintypes.DWORD),
+        ("lpBlob", ctypes.c_void_p),
+    ]
+
+
+def _register_windows_sdp_service(
+    sock: socket.socket,
+    channel: int,
+    service_uuid: str = CURSORLY_BT_UUID,
+    service_name: str = "Cursorly Trackpad",
+) -> Tuple[Optional[dict], Optional[int]]:
+    """
+    Publish an SDP record on Windows via WSASetServiceW so Android's
+    createRfcommSocketToServiceRecord(UUID) discovers the RFCOMM channel natively.
+
+    Returns (state_dict, win32_error_or_None).
+    """
+    if sys.platform != "win32":
+        return None, None
+
+    ws2_32 = ctypes.windll.ws2_32
+    ws2_32.getsockname.argtypes = [ctypes.c_size_t, ctypes.c_void_p, ctypes.POINTER(wintypes.INT)]
+    ws2_32.getsockname.restype = wintypes.INT
+    ws2_32.WSASetServiceW.argtypes = [ctypes.POINTER(_WSAQUERYSETW), wintypes.INT, wintypes.DWORD]
+    ws2_32.WSASetServiceW.restype = wintypes.INT
+    ws2_32.WSAGetLastError.argtypes = []
+    ws2_32.WSAGetLastError.restype = wintypes.INT
+
+    sa_bth = _SOCKADDR_BTH()
+    sa_len = wintypes.INT(ctypes.sizeof(_SOCKADDR_BTH))
+    if ws2_32.getsockname(sock.fileno(), ctypes.byref(sa_bth), ctypes.byref(sa_len)) != 0:
+        sa_bth.addressFamily = _AF_BTH
+        sa_bth.btAddr = 0
+        sa_bth.port = int(channel)
+
+    service_guid = _GUID.from_buffer_copy(uuid.UUID(service_uuid).bytes_le)
+    sa_ptr = ctypes.addressof(sa_bth)
+    sa_size = ctypes.sizeof(_SOCKADDR_BTH)
+
+    csaddr = _CSADDR_INFO()
+    csaddr.LocalAddr.lpSockaddr = sa_ptr
+    csaddr.LocalAddr.iSockaddrLength = sa_size
+    csaddr.RemoteAddr.lpSockaddr = sa_ptr
+    csaddr.RemoteAddr.iSockaddrLength = sa_size
+    csaddr.iSocketType = socket.SOCK_STREAM
+    csaddr.iProtocol = _BTHPROTO_RFCOMM
+
+    queryset = _WSAQUERYSETW()
+    queryset.dwSize = ctypes.sizeof(_WSAQUERYSETW)
+    queryset.lpszServiceInstanceName = service_name
+    queryset.lpServiceClassId = ctypes.pointer(service_guid)
+    queryset.lpszComment = "Cursorly Wireless Trackpad RFCOMM Service"
+    queryset.dwNameSpace = _NS_BTH
+    queryset.dwNumberOfCsAddrs = 1
+    queryset.lpcsaBuffer = ctypes.pointer(csaddr)
+
+    res = ws2_32.WSASetServiceW(ctypes.byref(queryset), _RNRSERVICE_REGISTER, 0)
+    if res != 0:
+        return None, int(ws2_32.WSAGetLastError())
+
+    # Keep all ctypes backing objects alive for RNRSERVICE_DELETE on stop()
+    return {
+        "ws2_32": ws2_32,
+        "sa_bth": sa_bth,
+        "guid": service_guid,
+        "csaddr": csaddr,
+        "queryset": queryset,
+    }, None
+
+
+def _unregister_windows_sdp_service(sdp_state: Optional[dict]) -> None:
+    """Remove a previously registered Windows Bluetooth SDP record."""
+    if not sdp_state:
+        return
+    try:
+        ws2_32 = sdp_state["ws2_32"]
+        queryset = sdp_state["queryset"]
+        ws2_32.WSASetServiceW(ctypes.byref(queryset), _RNRSERVICE_DELETE, 0)
+    except Exception:
+        pass
 
 
 def encode_rfcomm_frame(frame_type: int, payload: bytes) -> bytes:
@@ -70,12 +214,13 @@ class BluetoothTrackpadServer:
         self._server_sock: Optional[socket.socket] = None
         self._accept_thread: Optional[threading.Thread] = None
         self._active_client: Optional[socket.socket] = None
+        self._sdp_state: Optional[dict] = None
         self._client_lock = threading.Lock()
         self._write_lock = threading.Lock()
         self.available = False
 
     def start(self) -> bool:
-        """Start RFCOMM listener if a Bluetooth adapter is active. Returns True on success."""
+        """Start RFCOMM listener and register Windows SDP record if Bluetooth is active."""
         if self._running:
             return True
         if not hasattr(socket, "AF_BLUETOOTH"):
@@ -83,8 +228,13 @@ class BluetoothTrackpadServer:
 
         try:
             sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
-            sock.bind(("00:00:00:00:00:00", self.requested_channel))
-            sock.listen(1)
+            bind_channel = (
+                _BT_PORT_ANY_WIN32
+                if (sys.platform == "win32" and self.requested_channel == 0)
+                else self.requested_channel
+            )
+            sock.bind(("00:00:00:00:00:00", bind_channel))
+            sock.listen(4)
             sock.settimeout(0.5)
             _, channel = sock.getsockname()
             self.bound_channel = int(channel)
@@ -92,9 +242,21 @@ class BluetoothTrackpadServer:
             self._running = True
             self.available = True
 
+            self._sdp_state, sdp_err = _register_windows_sdp_service(
+                sock,
+                self.bound_channel,
+                CURSORLY_BT_UUID,
+            )
+            if sdp_err is not None:
+                print(
+                    f"[Bluetooth] Warning: SDP registration failed (WSA error {sdp_err}); "
+                    f"RFCOMM channel {self.bound_channel} will rely on discovery fallback."
+                )
+
             self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
             self._accept_thread.start()
-            print(f"[Bluetooth] RFCOMM server ready on channel {self.bound_channel} (UUID {CURSORLY_BT_UUID})")
+            sdp_note = "SDP registered" if self._sdp_state is not None else "no SDP"
+            print(f"[Bluetooth] RFCOMM server ready on channel {self.bound_channel} ({sdp_note}, UUID {CURSORLY_BT_UUID})")
             return True
         except OSError as exc:
             self.available = False
@@ -104,6 +266,8 @@ class BluetoothTrackpadServer:
 
     def stop(self) -> None:
         self._running = False
+        _unregister_windows_sdp_service(self._sdp_state)
+        self._sdp_state = None
         with self._client_lock:
             if self._active_client:
                 try:
@@ -148,15 +312,33 @@ class BluetoothTrackpadServer:
             except OSError:
                 break
 
+            previous: Optional[socket.socket] = None
             with self._client_lock:
+                previous = self._active_client
                 self._active_client = client
+            if previous is not None:
+                try:
+                    previous.close()
+                except Exception:
+                    pass
             if self.on_client_change:
                 self.on_client_change(f"Bluetooth ({addr[0]})")
+            threading.Thread(
+                target=self._run_client_session,
+                args=(client,),
+                daemon=True,
+            ).start()
+
+    def _run_client_session(self, client: socket.socket) -> None:
+        try:
             self._handle_client(client)
+        finally:
+            cleared = False
             with self._client_lock:
                 if self._active_client is client:
                     self._active_client = None
-            if self.on_client_change:
+                    cleared = True
+            if cleared and self.on_client_change:
                 self.on_client_change(None)
 
     def _handle_client(self, client: socket.socket) -> None:

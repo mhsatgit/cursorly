@@ -36,6 +36,7 @@ data class DiscoveredHost(
     val btUuid: String = "7a9d3c10-8f4b-4e2a-9c1d-5b6e7f8a9012",
     val lastSeenMs: Long = System.currentTimeMillis(),
     val pairedBtOnly: Boolean = false,
+    val isBtComputer: Boolean = false,
 ) {
     val primaryEndpoint: HostEndpoint?
         get() = endpoints.firstOrNull { it.kind == TransportKind.USB_TETHER }

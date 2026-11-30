@@ -115,6 +115,22 @@ fun ConnectionSheet(
                         }
                     }
                 }
+            } else if (status.state == ConnectionState.ERROR) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF2B1218)),
+                    border = BorderStroke(1.dp, Color(0xFFEF4444)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text("Connection Error", fontWeight = FontWeight.SemiBold, color = Color(0xFFFCA5A5), fontSize = 13.sp)
+                        Text(status.detail, color = Color(0xFFFECACA), fontSize = 12.sp)
+                    }
+                }
             }
 
             if (usbConnectedWithoutTethering) {
@@ -277,14 +293,12 @@ private fun HostCard(
                     }
                 }
                 if (host.btMac != null) {
-                    if (!host.pairedBtOnly) {
-                        FilledTonalButton(
-                            onClick = { onConnect(TransportKind.BLUETOOTH_HOST, null) },
-                            shape = RoundedCornerShape(8.dp),
-                        ) {
-                            Icon(Icons.Default.Bluetooth, contentDescription = null, modifier = Modifier.padding(end = 4.dp))
-                            Text("BT Host", fontSize = 12.sp)
-                        }
+                    FilledTonalButton(
+                        onClick = { onConnect(TransportKind.BLUETOOTH_HOST, null) },
+                        shape = RoundedCornerShape(8.dp),
+                    ) {
+                        Icon(Icons.Default.Bluetooth, contentDescription = null, modifier = Modifier.padding(end = 4.dp))
+                        Text("BT Host", fontSize = 12.sp)
                     }
                     OutlinedButton(
                         onClick = { onConnect(TransportKind.BLUETOOTH_HID, null) },

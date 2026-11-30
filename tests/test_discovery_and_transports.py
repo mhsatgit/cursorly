@@ -10,6 +10,9 @@ from cursorly.adapters.adb_streamer import ADBMultiTouchStreamer
 from cursorly.adapters.bluetooth_server import (
     FRAME_BINARY_TOUCH,
     FRAME_JSON_CONTROL,
+    BluetoothTrackpadServer,
+    _GUID,
+    _SOCKADDR_BTH,
     decode_rfcomm_frames,
     encode_rfcomm_frame,
 )
@@ -121,6 +124,116 @@ class TestDiscoveryAndTransports(unittest.TestCase):
             mac = get_local_bluetooth_mac()
             if mac is not None:
                 self.assertRegex(mac, r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$")
+
+    def test_windows_sdp_ctypes_layout(self):
+        import ctypes
+        import uuid
+
+        self.assertEqual(ctypes.sizeof(_SOCKADDR_BTH), 30)
+        u = uuid.UUID("7a9d3c10-8f4b-4e2a-9c1d-5b6e7f8a9012")
+        guid = _GUID.from_buffer_copy(u.bytes_le)
+        self.assertEqual(guid.Data1, 0x7A9D3C10)
+        self.assertEqual(guid.Data2, 0x8F4B)
+        self.assertEqual(guid.Data3, 0x4E2A)
+        self.assertEqual(bytes(guid.Data4), bytes.fromhex("9c1d5b6e7f8a9012"))
+
+    def test_bluetooth_server_start_stop_registers_and_unregisters_sdp(self):
+        import socket as sock_mod
+        from unittest.mock import MagicMock
+
+        fake_sock = MagicMock()
+        fake_sock.getsockname.return_value = ("00:00:00:00:00:00", 7)
+        fake_sock.accept.side_effect = OSError("stopped")
+        fake_sdp_state = {"token": 1}
+
+        server = BluetoothTrackpadServer()
+        with (
+            patch.object(sock_mod, "AF_BLUETOOTH", 32, create=True),
+            patch.object(sock_mod, "BTPROTO_RFCOMM", 3, create=True),
+            patch("cursorly.adapters.bluetooth_server.socket.socket", return_value=fake_sock),
+            patch(
+                "cursorly.adapters.bluetooth_server._register_windows_sdp_service",
+                return_value=(fake_sdp_state, None),
+            ) as mock_reg,
+            patch("cursorly.adapters.bluetooth_server._unregister_windows_sdp_service") as mock_unreg,
+        ):
+            started = server.start()
+            self.assertTrue(started)
+            self.assertEqual(server.bound_channel, 7)
+            mock_reg.assert_called_once()
+            server.stop()
+            mock_unreg.assert_called_once_with(fake_sdp_state)
+
+    def test_bluetooth_server_dispatches_touch_and_control_frames(self):
+        class _FakeClientSocket:
+            def __init__(self, incoming: bytes):
+                self._in = incoming
+                self._pos = 0
+                self.sent = bytearray()
+                self.closed = False
+
+            def settimeout(self, _timeout):
+                pass
+
+            def recv(self, size: int) -> bytes:
+                if self._pos >= len(self._in):
+                    return b""
+                chunk = self._in[self._pos : self._pos + size]
+                self._pos += len(chunk)
+                return chunk
+
+            def sendall(self, data: bytes) -> None:
+                self.sent.extend(data)
+
+            def close(self) -> None:
+                self.closed = True
+
+        engine = GestureEngine()
+        actions_seen = []
+        client_states = []
+        server = BluetoothTrackpadServer(
+            callback_engine=engine,
+            on_action=lambda act, args: actions_seen.append((act, args)),
+            on_client_change=lambda c: client_states.append(c),
+        )
+        server._running = True
+
+        incoming = (
+            encode_rfcomm_frame(
+                FRAME_JSON_CONTROL,
+                json.dumps({"action": "client_hello", "device_name": "Pixel"}).encode("utf-8"),
+            )
+            + encode_rfcomm_frame(
+                FRAME_JSON_CONTROL,
+                json.dumps({"action": "ping", "t": 12345}).encode("utf-8"),
+            )
+            + encode_rfcomm_frame(FRAME_BINARY_TOUCH, struct.pack(PACKET_FORMAT, 0, 0, 10.0, 20.0, 1.0))
+            + encode_rfcomm_frame(FRAME_BINARY_TOUCH, struct.pack(PACKET_FORMAT, 1, 0, 30.0, 20.0, 1.01))
+        )
+        fake_client = _FakeClientSocket(incoming)
+        with server._client_lock:
+            server._active_client = fake_client
+
+        server._run_client_session(fake_client)
+
+        frames = decode_rfcomm_frames(fake_client.sent)
+        events = [json.loads(payload.decode("utf-8"))["event"] for _, payload in frames]
+        self.assertIn("state_sync", events)
+        self.assertIn("pong", events)
+        self.assertTrue(any(act == GestureAction.MOVE for act, _ in actions_seen))
+        self.assertIn("Pixel (Bluetooth)", client_states)
+        self.assertEqual(client_states[-1], None)
+        self.assertTrue(fake_client.closed)
+
+        # Superseded old session exiting must not clear newer active client
+        old_client = _FakeClientSocket(b"")
+        new_client = _FakeClientSocket(b"")
+        client_states.clear()
+        with server._client_lock:
+            server._active_client = new_client
+        server._run_client_session(old_client)
+        self.assertEqual(client_states, [])
+        self.assertIs(server._active_client, new_client)
 
 
 if __name__ == "__main__":

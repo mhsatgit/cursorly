@@ -27,6 +27,7 @@ import java.io.BufferedOutputStream
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 class BluetoothRfcommTransport(private val context: Context) : TrackpadTransport {
 
@@ -51,6 +52,7 @@ class BluetoothRfcommTransport(private val context: Context) : TrackpadTransport
     private var outStream: BufferedOutputStream? = null
     @Volatile
     private var manualDisconnect = false
+    private val attemptSeq = AtomicInteger(0)
     private val writeLock = Any()
     private val writeExecutor = Executors.newSingleThreadExecutor()
     private var ioJob: Job? = null
@@ -58,13 +60,18 @@ class BluetoothRfcommTransport(private val context: Context) : TrackpadTransport
 
     @SuppressLint("MissingPermission")
     override fun connect(target: ConnectionTarget) {
-        val address = target.btAddress ?: return
+        val address = target.btAddress
+        if (address.isNullOrBlank()) {
+            _status.value = ConnectionStatus(ConnectionState.ERROR, target, "Bluetooth MAC address unavailable")
+            return
+        }
         if (!HostDiscoveryManager.hasBluetoothPermissions(context)) {
             _status.value = ConnectionStatus(ConnectionState.ERROR, target, "Bluetooth permission required")
             return
         }
 
         disconnect()
+        val attemptId = attemptSeq.incrementAndGet()
         manualDisconnect = false
         _status.value = ConnectionStatus(
             state = ConnectionState.CONNECTING,
@@ -73,9 +80,11 @@ class BluetoothRfcommTransport(private val context: Context) : TrackpadTransport
         )
 
         ioJob = scope.launch {
+            var connectedSocket: BluetoothSocket? = null
             try {
                 val btMgr = context.getSystemService(BluetoothManager::class.java)
                 val adapter = btMgr?.adapter ?: throw IOException("Bluetooth adapter unavailable")
+                if (!adapter.isEnabled) throw IOException("Bluetooth is turned off")
                 val device = adapter.getRemoteDevice(address)
 
                 try {
@@ -83,25 +92,16 @@ class BluetoothRfcommTransport(private val context: Context) : TrackpadTransport
                 } catch (_: SecurityException) {
                 }
 
-                var btSocket: BluetoothSocket? = null
-                try {
-                    btSocket = device.createRfcommSocketToServiceRecord(CURSORLY_SPP_UUID)
-                    btSocket.connect()
-                } catch (sdpErr: IOException) {
+                val btSocket = openRfcommSocket(device, target.btChannel)
+                if (!isActive || manualDisconnect || attemptSeq.get() != attemptId) {
                     try {
-                        btSocket?.close()
+                        btSocket.close()
                     } catch (_: Exception) {
                     }
-                    val channel = target.btChannel
-                    if (channel != null && channel > 0) {
-                        val method = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
-                        btSocket = method.invoke(device, channel) as BluetoothSocket
-                        btSocket.connect()
-                    } else {
-                        throw sdpErr
-                    }
+                    return@launch
                 }
 
+                connectedSocket = btSocket
                 socket = btSocket
                 outStream = BufferedOutputStream(btSocket.outputStream, 1024)
                 _status.value = ConnectionStatus(
@@ -113,14 +113,14 @@ class BluetoothRfcommTransport(private val context: Context) : TrackpadTransport
                 startPingLoop()
 
                 val input = btSocket.inputStream
-                while (isActive) {
+                while (isActive && !manualDisconnect && attemptSeq.get() == attemptId) {
                     val frame = PacketCodec.readRfcommFrame(input) ?: break
                     if (frame.first == PacketCodec.RFCOMM_FRAME_JSON_CONTROL) {
                         handleIncomingJson(String(frame.second, Charsets.UTF_8))
                     }
                 }
             } catch (e: Exception) {
-                if (!manualDisconnect) {
+                if (!manualDisconnect && attemptSeq.get() == attemptId) {
                     _status.value = ConnectionStatus(
                         state = ConnectionState.ERROR,
                         target = target,
@@ -128,12 +128,81 @@ class BluetoothRfcommTransport(private val context: Context) : TrackpadTransport
                     )
                 }
             } finally {
-                cleanupSocket()
-                if (!manualDisconnect && _status.value.state == ConnectionState.CONNECTED) {
+                if (connectedSocket != null && socket === connectedSocket) {
+                    cleanupSocket()
+                } else {
+                    try {
+                        connectedSocket?.close()
+                    } catch (_: Exception) {
+                    }
+                }
+                if (!manualDisconnect && attemptSeq.get() == attemptId && _status.value.state == ConnectionState.CONNECTED) {
                     _status.value = ConnectionStatus(ConnectionState.DISCONNECTED, null, "Not connected")
                 }
             }
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openRfcommSocket(device: android.bluetooth.BluetoothDevice, knownChannel: Int?): BluetoothSocket {
+        var lastError: IOException? = null
+
+        // 1. Standard secure SDP lookup for Cursorly's SPP UUID
+        try {
+            val s = device.createRfcommSocketToServiceRecord(CURSORLY_SPP_UUID)
+            try {
+                s.connect()
+                return s
+            } catch (e: IOException) {
+                lastError = e
+                try {
+                    s.close()
+                } catch (_: Exception) {
+                }
+            }
+        } catch (e: IOException) {
+            lastError = e
+        }
+
+        // 2. Insecure SDP fallback in case Windows/Android link encryption states differ
+        try {
+            val s = device.createInsecureRfcommSocketToServiceRecord(CURSORLY_SPP_UUID)
+            try {
+                s.connect()
+                return s
+            } catch (e: IOException) {
+                lastError = e
+                try {
+                    s.close()
+                } catch (_: Exception) {
+                }
+            }
+        } catch (e: IOException) {
+            lastError = e
+        }
+
+        // 3. Direct channel fallback when known from UDP discovery
+        if (knownChannel != null && knownChannel > 0) {
+            try {
+                val method = device.javaClass.getMethod("createRfcommSocket", Int::class.javaPrimitiveType)
+                val s = method.invoke(device, knownChannel) as BluetoothSocket
+                try {
+                    s.connect()
+                    return s
+                } catch (e: IOException) {
+                    lastError = e
+                    try {
+                        s.close()
+                    } catch (_: Exception) {
+                    }
+                }
+            } catch (e: Exception) {
+                if (e is IOException) lastError = e
+            }
+        }
+
+        val reason = lastError?.message?.takeIf { it.isNotBlank() } ?: "SDP service not found"
+        throw IOException("BT Host failed ($reason) — start Cursorly on PC & pair BT")
     }
 
     private fun handleIncomingJson(text: String) {
@@ -171,6 +240,7 @@ class BluetoothRfcommTransport(private val context: Context) : TrackpadTransport
 
     override fun disconnect() {
         manualDisconnect = true
+        attemptSeq.incrementAndGet()
         ioJob?.cancel()
         pingJob?.cancel()
         cleanupSocket()

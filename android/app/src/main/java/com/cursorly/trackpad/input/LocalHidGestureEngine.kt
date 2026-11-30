@@ -158,6 +158,14 @@ class LocalHidGestureEngine(
         return HidReportAction(buttons = currentButtonMask())
     }
 
+    fun clickButton(maskBit: Int): List<HidReportAction> {
+        val base = currentButtonMask()
+        return listOf(
+            HidReportAction(buttons = base or maskBit),
+            HidReportAction(buttons = base),
+        )
+    }
+
     fun onTouchDown(pointerId: Int, x: Float, y: Float, timestampSec: Double): List<HidReportAction> {
         val actions = mutableListOf<HidReportAction>()
         touches[pointerId] = TouchPoint(

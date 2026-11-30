@@ -2,6 +2,7 @@ package com.cursorly.trackpad.discovery
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.Context
@@ -156,20 +157,34 @@ class HostDiscoveryManager(private val context: Context) {
             val btMgr = context.getSystemService(BluetoothManager::class.java)
             val adapter = btMgr?.adapter ?: return
             val bonded: Set<BluetoothDevice> = adapter.bondedDevices ?: emptySet()
+            val bondedMacs = HashSet<String>(bonded.size)
             synchronized(hostMap) {
                 for (dev in bonded) {
                     val mac = dev.address?.uppercase() ?: continue
+                    bondedMacs.add(mac)
                     val name = dev.name ?: "Bluetooth PC"
+                    val isComputer = dev.bluetoothClass?.majorDeviceClass == BluetoothClass.Device.Major.COMPUTER
                     val existingNet = hostMap.values.firstOrNull { !it.pairedBtOnly && it.btMac.equals(mac, ignoreCase = true) }
+                    val key = "bt:$mac"
                     if (existingNet == null) {
-                        val key = "bt:$mac"
-                        if (!hostMap.containsKey(key)) {
-                            hostMap[key] = DiscoveredHost(
-                                id = key,
-                                hostName = name,
-                                btMac = mac,
-                                pairedBtOnly = true,
-                            )
+                        hostMap[key] = DiscoveredHost(
+                            id = key,
+                            hostName = name,
+                            btMac = mac,
+                            pairedBtOnly = true,
+                            isBtComputer = isComputer,
+                        )
+                    } else {
+                        hostMap.remove(key)
+                    }
+                }
+                val iter = hostMap.entries.iterator()
+                while (iter.hasNext()) {
+                    val entry = iter.next()
+                    if (entry.value.pairedBtOnly) {
+                        val mac = entry.value.btMac?.uppercase()
+                        if (mac == null || !bondedMacs.contains(mac)) {
+                            iter.remove()
                         }
                     }
                 }
@@ -367,7 +382,9 @@ class HostDiscoveryManager(private val context: Context) {
     private fun publishHosts() {
         synchronized(hostMap) {
             _hosts.value = hostMap.values.sortedWith(
-                compareBy<DiscoveredHost> { it.pairedBtOnly }.thenBy { it.hostName.lowercase() }
+                compareBy<DiscoveredHost> { it.pairedBtOnly }
+                    .thenByDescending { it.isBtComputer }
+                    .thenBy { it.hostName.lowercase() }
             )
         }
     }
