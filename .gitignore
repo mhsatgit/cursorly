@@ -29,6 +29,7 @@ MANIFEST
 # PyInstaller / Py2exe
 *.manifest
 *.spec
+!packaging/windows/Cursorly.spec
 
 # Installer logs
 pip-log.txt

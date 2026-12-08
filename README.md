@@ -23,7 +23,7 @@
 - **One Euro (1€) Adaptive Jitter Filtering & Error Diffusion:** Suppresses capacitive sensor jitter down to `0.8 Hz` during micro-aiming while opening up to `120 Hz+` for lag-free flicks, paired with a fractional `SubpixelAccumulator` that preserves remainders across integer `SendInput` ticks.
 - **Double-Tap-to-Drag & Multi-Touch Gestures:** Implements a `200 ms` deferred single-tap + `8 dp` drag-start disambiguation state machine so double-tap cleanly maximizes windows while double-tap-and-move drags smoothly, alongside 2-finger smooth scroll, pinch-to-zoom, 2-finger right click, 3-finger middle click, virtual desktop switching (`Win+Ctrl+Left/Right`), and Task View (`Win+Tab`).
 - **Split-Touch Mouse Buttons & Remote Keyboard:** Independent multi-touch **Left Click**, **Mid**, and **Right Click** buttons below the trackpad surface let you hold any mouse button while moving, tapping, or scrolling, paired with a collapsible remote Unicode keyboard and shortcut bar.
-- **Zero-Config Multi-Interface Auto-Discovery:** Combines UDP broadcast beacons (`41234`), mDNS/NSD (`_cursorly._tcp.`), and Windows Bluetooth radio lookup (`bthprops.cpl`) so the Android app automatically discovers PCs across Wi-Fi, Hotspot, USB Tethering, and Bluetooth.
+- **Zero-Config Multi-Interface Auto-Discovery:** The Windows host announces itself over UDP (`41234`) across Wi-Fi, hotspot, and USB tethering. Android also checks paired Bluetooth devices and listens for mDNS/NSD (`_cursorly._tcp.`).
 - **Dual Orientation & Precision Sniper Mode:** Supports **Portrait** and 90°-rotated **Landscape** tracking plus an instant **Sniper Mode** (`0.35x` sensitivity dampener) controllable from either the phone UI or live PC console hotkeys.
 
 ## Tech Stack
@@ -100,7 +100,7 @@ Cursorly/
 | Transport Mode | PC Host Required | Auto-Discovery | Typical Rate / Latency | Best Use Case |
 | :--- | :---: | :---: | :---: | :--- |
 | **USB Tethering (RNDIS)** | Yes | Yes (UDP `41234`) | `120–360 Hz` · `~1–8 ms` | Lowest-jitter wired connection without ADB |
-| **Wi-Fi / Mobile Hotspot** | Yes | Yes (UDP + mDNS) | `120–360 Hz` · `~5–15 ms` | Everyday wireless control on local LAN or phone hotspot |
+| **Wi-Fi / Mobile Hotspot** | Yes | Yes (UDP `41234`) | `120–360 Hz` · `~5–15 ms` | Everyday wireless control on local LAN or phone hotspot |
 | **Bluetooth Host (RFCOMM)** | Yes | Yes (Paired BT + UDP) | `120 Hz+` · Wireless | Wireless control without Wi-Fi or shared LAN |
 | **Bluetooth HID Mouse** | **No** | Paired BT Device | Native HID Mouse | Controlling Windows, macOS, or Linux with zero host software |
 | **Direct ADB Kernel Stream** | Yes | USB / Wireless ADB | `120–360 Hz+` · `~1–3 ms` | Zero-app Linux `/dev/input/event*` digitizer capture |
@@ -108,27 +108,19 @@ Cursorly/
 
 ## Getting Started
 
-### Prerequisites
+### Option 1: Windows installer
 
-- **Windows 10 or Windows 11** (for the PC host using Win32 `SendInput`)
-- **Python** `>= 3.10` (with `venv` and `pip`)
-- **Android Device** (`Android 9 / API 28+`)
-- **Optional (for building from source or ADB mode):** **Android Studio** (with Android SDK Platform `37.0`, Build-Tools `37.0.0`, and Platform-Tools installed via SDK Manager); ensure Android SDK `platform-tools` (`adb`) is on your `PATH` if using `--mode adb`
+1. On Windows 10 or 11 x64, download `Cursorly-Setup-x64.exe` from [GitHub Releases](https://github.com/mhsatgit/Cursorly/releases) when available. Run setup, then open **Cursorly** from the Start menu. The installer includes the Python runtime and works offline.
+2. On Android 9 or later, install the [Cursorly Android APK](https://github.com/mhsatgit/cursorly/releases/download/v1.0.0/Cursorly-v1.0.0-debug.apk).
+3. Connect the phone and PC over a trusted private Wi-Fi network, mobile hotspot, USB tethering, or paired Bluetooth. If Windows Firewall prompts, allow access on **Private** networks only. Open Cursorly on your phone and select the PC under **Available PCs**. The LAN host accepts cursor and keyboard input from clients that can reach it, so keep it on trusted private networks.
+4. Press `Ctrl+C` in the Windows host window to stop Cursorly.
 
-### Option 1: Quick Start (Recommended for Users)
-
-1. **Install the Android App:** Download the latest APK from [GitHubReleases](https://github.com/mhsatgit/Cursorly/releases/latest) and install it on your Android phone.
-2. **Setup the PC Host:** Double-click **`setup.bat`** on Windows (creates `.venv` and installs dependencies from
-    `requirements.txt`).
-3. **Launch the PC Host:** Double-click **`run_cursorly.bat`** to start Cursorly in default Seamless mode (Wi-Fi / Hotspot /
-    USB Tethering + Bluetooth RFCOMM + Auto-Discovery). If Windows Firewall prompts, allow access on **Private** networks.
-4. **Connect:** Open **Cursorly** on your phone—your PC appears automatically in **Available PCs** (or auto-connects when a
-    single host is detected).
+To run from a source checkout on Windows, install Python 3.10 or newer, double-click `setup.bat`, then run `run_cursorly.bat`. Direct ADB mode also requires [Android SDK Platform Tools](https://developer.android.com/tools/releases/platform-tools) with `adb` on `PATH`.
 
 ### Option 2: Manual Setup & CLI Launch
 
 #### 1. **Install the Android App:**
-  Download the latest APK from [GitHubReleases](https://github.com/mhsatgit/Cursorly/releases/latest)
+ Download the APK from the [Android release](https://github.com/mhsatgit/cursorly/releases/tag/v1.0.0).
   and install it on your Android phone.
 
 #### 2. Clone the repository and create a Python virtual environment
@@ -169,6 +161,17 @@ python -m cursorly.main --mode adb --serial 192.168.1.50:5555
 4. **Browser Fallback:** Without installing the APK, open `http://<PC_IP>:8080` in Chrome or Firefox on your phone.
 
 ## Running Tests & Building
+
+### Build the Windows installer
+
+Use x64 Python 3.13 and the [Inno Setup 6.7.4 compiler](https://github.com/jrsoftware/issrc/releases/tag/is-6_7_4). Run from the repository root in PowerShell and set the path to your `ISCC.exe`.
+
+```powershell
+.\packaging\windows\Build-CursorlySetup.ps1 -IsccPath 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+.\build\windows\venv\Scripts\python.exe -B packaging\windows\smoke_test.py dist\windows\Cursorly-Setup-x64.exe
+```
+
+The build script installs the pinned packaging dependencies, runs the Python tests, and writes the setup EXE and its SHA-256 checksum to `dist\windows`. It enforces a limit of 50,000,000 bytes. Run the smoke test on a Windows account without an existing Cursorly installation. It exercises the installer, installed host, and uninstaller.
 
 ### Run Python Unit Tests & Lint
 
