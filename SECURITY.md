@@ -10,6 +10,6 @@ We take the security of Cursorly seriously. If you believe you have discovered a
 
 ## Security Scope Note
 
-Cursorly listens on local network interfaces (HTTP/WebSocket port `8080`, UDP discovery port `41234`, and Bluetooth RFCOMM) for touch and keyboard input injection. Only run the host service on trusted local networks, USB tethering links, or paired Bluetooth devices.
+Cursorly receives touch and keyboard input over HTTP/WebSocket on TCP port `8080` and Bluetooth RFCOMM. It uses UDP port `41234` for discovery. The WebSocket endpoint accepts input from clients that can reach it without application-level authentication. Use trusted private networks, USB tethering links, or paired Bluetooth devices, and keep the host ports off the public internet.
 
 Thank you for helping keep Cursorly safe for everyone!

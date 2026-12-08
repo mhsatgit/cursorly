@@ -3,8 +3,12 @@ name: Cursorly CI
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -64,7 +68,10 @@ jobs:
         run: ./packaging/windows/Build-CursorlySetup.ps1 -IsccPath $env:CURSORLY_ISCC
 
       - name: Test the installed host
-        run: ./build/windows/venv/Scripts/python.exe -B packaging/windows/smoke_test.py dist/windows/Cursorly-Setup-x64.exe
+        run: |
+          ./build/windows/venv/Scripts/python.exe -B packaging/windows/smoke_test.py dist/windows/Cursorly-Setup-x64.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./build/windows/venv/Scripts/python.exe -B packaging/windows/smoke_test.py dist/windows/Cursorly-Setup-x64.exe --default-directory
 
       - name: Upload the tested installer
         uses: actions/upload-artifact@v4
@@ -102,6 +109,6 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x android/gradlew
 
-      - name: Run Android tasks, unit tests, lint, and debug build
+      - name: Test and build the Android app
         working-directory: android
-        run: ./gradlew tasks testDebugUnitTest lintDebug assembleDebug --no-daemon
+        run: ./gradlew testDebugUnitTest lintRelease assembleDebug assembleRelease --no-daemon

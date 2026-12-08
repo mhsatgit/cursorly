@@ -79,3 +79,11 @@ android/local.properties
 android/**/build/
 *.apk
 *.aab
+
+# Local signing material
+*.jks
+*.keystore
+*.p12
+*.pfx
+keystore.properties
+.env.*

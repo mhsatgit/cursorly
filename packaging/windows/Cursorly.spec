@@ -33,5 +33,13 @@ analysis = Analysis(
     ],
 )
 archive = PYZ(analysis.pure)
-app = EXE(archive, analysis.scripts, exclude_binaries=True, name='Cursorly', console=True, upx=False)
+app = EXE(
+    archive,
+    analysis.scripts,
+    exclude_binaries=True,
+    name='Cursorly',
+    console=True,
+    icon=str(spec_dir / 'Cursorly.ico'),
+    upx=False,
+)
 bundle = COLLECT(app, analysis.binaries, analysis.datas, name='Cursorly', upx=False)

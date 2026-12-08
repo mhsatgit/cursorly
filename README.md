@@ -1,6 +1,6 @@
 # Cursorly – Ultra-Precise Mobile Mouse Control
 
-![Version](https://img.shields.io/badge/version-1.0.0-blue.svg)
+![GitHub release](https://img.shields.io/github/v/release/mhsatgit/cursorly)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB)
 ![FastAPI](https://img.shields.io/badge/FastAPI-%3E%3D0.110-009688)
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.2-7F52FF)
@@ -10,7 +10,7 @@
 
 **Cursorly** is an open-source, end-to-end **Mobile-to-PC Touchpad and Mouse Control System**. Built with a **Python + FastAPI + Win32 `SendInput`** host engine and a **Kotlin + Jetpack Compose** Android client (plus a zero-install browser trackpad and direct ADB Linux kernel streamer), Cursorly turns any Android phone or tablet into a **low-latency**, **jitter-free**, **multi-touch wireless or wired trackpad**.
 
-> **Windows Host & Standalone Bluetooth HID Note:** The PC host service targets **Windows 10 / 11** via native Win32 `SendInput` and multimedia timers (when targeting an elevated/Administrator window, run the host terminal as Administrator so Windows UIPI permits input injection). For **host-free** usage across Windows, macOS, or Linux, the Android app also includes a **Standalone Bluetooth HID Mouse** mode.
+> The PC host targets **Windows 10 / 11** and runs as the current user. Windows restricts simulated input to windows at the same or a lower privilege level. **Standalone Bluetooth HID Mouse** mode also works with compatible Bluetooth devices without the PC host.
 
 ```text
 [ TOUCH STREAM ] ──► [ TRANSPORT ] ──► [ GESTURE ENGINE ] ──► [ 1€ FILTER & BALLISTICS ] ──► [ SUB-PIXEL ACCUMULATOR ] ──► [ WIN32 / BT HID ]
@@ -108,22 +108,19 @@ Cursorly/
 
 ## Getting Started
 
-### Option 1: Windows installer
+### Download and connect
 
-1. On Windows 10 or 11 x64, download `Cursorly-Setup-x64.exe` from [GitHub Releases](https://github.com/mhsatgit/Cursorly/releases) when available. Run setup, then open **Cursorly** from the Start menu. The installer includes the Python runtime and works offline.
-2. On Android 9 or later, install the [Cursorly Android APK](https://github.com/mhsatgit/cursorly/releases/download/v1.0.0/Cursorly-v1.0.0-debug.apk).
-3. Connect the phone and PC over a trusted private Wi-Fi network, mobile hotspot, USB tethering, or paired Bluetooth. If Windows Firewall prompts, allow access on **Private** networks only. Open Cursorly on your phone and select the PC under **Available PCs**. The LAN host accepts cursor and keyboard input from clients that can reach it, so keep it on trusted private networks.
-4. Press `Ctrl+C` in the Windows host window to stop Cursorly.
+Get `Cursorly-Setup-x64.exe`, `Cursorly-Android.apk`, and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/mhsatgit/cursorly/releases/latest).
 
-To run from a source checkout on Windows, install Python 3.10 or newer, double-click `setup.bat`, then run `run_cursorly.bat`. Direct ADB mode also requires [Android SDK Platform Tools](https://developer.android.com/tools/releases/platform-tools) with `adb` on `PATH`.
+1. Run setup on Windows 10 or 11 x64 and approve the Windows administrator prompt. The default destination is `C:\Program Files\Cursorly`. Type a different path or select **Browse** to choose an existing folder. Use **Make New Folder** to create a folder inside the selected location. Open **Cursorly** from the Start menu when setup finishes. The installer bundles Python and works offline.
+2. Install the APK on Android 9 or later and open Cursorly. For Wi-Fi, hotspot, or USB tethering, use a trusted private network and select the PC under **Available PCs**. For Bluetooth, pair the phone and PC in system settings and choose **BT Host** in Cursorly.
+3. If Windows Firewall prompts, allow access on **Private** networks only. The LAN host accepts cursor and keyboard input from clients that can reach it. Press `Ctrl+C` in the host window when you finish.
 
-### Option 2: Manual Setup & CLI Launch
+For browser control, open `http://<PC_IP>:8080` on the phone while the Windows host is running.
 
-#### 1. **Install the Android App:**
- Download the APK from the [Android release](https://github.com/mhsatgit/cursorly/releases/tag/v1.0.0).
-  and install it on your Android phone.
+### Run the Windows host from source
 
-#### 2. Clone the repository and create a Python virtual environment
+Install Python 3.10 or newer, then run `setup.bat` followed by `run_cursorly.bat` from the checkout. For manual setup, run the following commands.
 
 ```powershell
 git clone https://github.com/mhsatgit/Cursorly.git
@@ -133,7 +130,7 @@ py -3 -m venv .venv
 pip install -r requirements.txt
 ```
 
-#### 3. Run the PC Host
+Start the host with the default settings or select a mode and settings from the command line.
 
 ```powershell
 # Default Seamless mode (WebSocket + UDP Auto-Discovery + Bluetooth RFCOMM)
@@ -153,12 +150,7 @@ python -m cursorly.main --mode bluetooth
 python -m cursorly.main --mode adb --serial 192.168.1.50:5555
 ```
 
-### Option 3: Android App & Connection
-
-1. Open `android/` in **Android Studio** and build/install the APK (see [Run Android Unit Tests & Build Debug APK](#run-android-unit-tests--build-debug-apk)).
-2. Or install the generated APK onto your phone (`adb install -r android\app\build\outputs\apk\debug\app-debug.apk`).
-3. Launch **Cursorly** on Android while the PC host is running—your PC appears automatically in **Available PCs** (or auto-connects when a single host is detected).
-4. **Browser Fallback:** Without installing the APK, open `http://<PC_IP>:8080` in Chrome or Firefox on your phone.
+Direct ADB mode requires [Android SDK Platform Tools](https://developer.android.com/tools/releases/platform-tools) with `adb` on `PATH`.
 
 ## Running Tests & Building
 
@@ -171,7 +163,9 @@ Use x64 Python 3.13 and the [Inno Setup 6.7.4 compiler](https://github.com/jrsof
 .\build\windows\venv\Scripts\python.exe -B packaging\windows\smoke_test.py dist\windows\Cursorly-Setup-x64.exe
 ```
 
-The build script installs the pinned packaging dependencies, runs the Python tests, and writes the setup EXE and its SHA-256 checksum to `dist\windows`. It enforces a limit of 50,000,000 bytes. Run the smoke test on a Windows account without an existing Cursorly installation. It exercises the installer, installed host, and uninstaller.
+The build script installs the pinned packaging dependencies, runs the Python tests, and writes the setup EXE and its SHA-256 checksum to `dist\windows`. It enforces a limit of 50,000,000 bytes. Run the smoke test from an elevated PowerShell window on a PC without an existing Cursorly installation. It tests a custom path by default. Add `--default-directory` to test the Program Files destination.
+
+See [Preparing a GitHub release](CONTRIBUTING.md#preparing-a-github-release) for signing the Android APK and preparing the release assets.
 
 ### Run Python Unit Tests & Lint
 
